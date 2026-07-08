@@ -16,6 +16,7 @@ import (
 
 	"github.com/petersimmons1972/factvault/internal/assembler"
 	"github.com/petersimmons1972/factvault/internal/auth"
+	"github.com/petersimmons1972/factvault/internal/briefs"
 	"github.com/petersimmons1972/factvault/internal/testdb"
 )
 
@@ -83,25 +84,7 @@ func TestBriefRoutesTenantScoped(t *testing.T) {
 	defer pool.Close()
 
 	tenantID := uuid.NewString()
-	entityID := uuid.NewString()
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		t.Fatalf("begin tx: %v", err)
-	}
-	defer func() {
-		if err := tx.Rollback(ctx); err != nil {
-			t.Logf("rollback (expected after commit): %v", err)
-		}
-	}()
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
-		t.Fatalf("set tenant: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO entities (id, tenant_id, label, type_uri) VALUES ($1, $2, 'Acme', 'https://schema.org/Organization')`, entityID, tenantID); err != nil {
-		t.Fatalf("insert entity: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	entityID, _, _ := seedBriefAssemblyFixture(ctx, t, pool, tenantID, "Acme")
 
 	privPEM, pubPEM, err := auth.GenerateKeyPair()
 	if err != nil {
@@ -121,7 +104,7 @@ func TestBriefRoutesTenantScoped(t *testing.T) {
 	}
 
 	h := New(pool, pub, "").Router()
-	body := []byte(`{"source_kind":"dossier","entity_id":"` + entityID + `","bundle":{"entity_id":"` + entityID + `","tenant_id":"` + tenantID + `","entities":[],"statements":[],"sources":[],"assembled_at":"2026-01-01T00:00:00Z"}}`)
+	body := []byte(`{"source_kind":"dossier","entity_id":"` + entityID + `"}`)
 	req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp := httptest.NewRecorder()
@@ -136,6 +119,129 @@ func TestBriefRoutesTenantScoped(t *testing.T) {
 	h.ServeHTTP(listResp, listReq)
 	if listResp.Code != http.StatusOK {
 		t.Fatalf("list code=%d body=%s", listResp.Code, listResp.Body.String())
+	}
+}
+
+func TestPostBriefGenerateRejectsClientForgedBundle(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantA := uuid.NewString()
+	tenantB := uuid.NewString()
+	entityA, _, _ := seedBriefAssemblyFixture(ctx, t, pool, tenantA, "Tenant A Entity")
+	entityB, _, _ := seedBriefAssemblyFixture(ctx, t, pool, tenantB, "Tenant B Entity")
+
+	privPEM, pubPEM, err := auth.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("keys: %v", err)
+	}
+	priv, err := auth.ParsePrivateKeyPEM(privPEM)
+	if err != nil {
+		t.Fatalf("parse private key: %v", err)
+	}
+	pub, err := auth.ParsePublicKeyPEM(pubPEM)
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	tokenA, err := auth.SignRS256(priv, auth.Claims{
+		TenantID:  tenantA,
+		Subject:   "tester-a",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+
+	h := New(pool, pub, "").Router()
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "bundle tenant mismatch",
+			body: `{"source_kind":"dossier","entity_id":"` + entityA + `","bundle":{"entity_id":"` + entityA + `","tenant_id":"` + tenantB + `","entities":[],"statements":[],"sources":[],"assembled_at":"2026-01-01T00:00:00Z"}}`,
+		},
+		{
+			name: "bundle references cross tenant ids",
+			body: `{"source_kind":"dossier","entity_id":"` + entityA + `","bundle":{"entity_id":"` + entityA + `","tenant_id":"` + tenantA + `","entities":[{"id":"` + entityB + `","name":"forged","type_uri":"https://schema.org/Thing"}],"statements":[],"sources":[],"assembled_at":"2026-01-01T00:00:00Z"}}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader([]byte(tc.body)))
+			req.Header.Set("Authorization", "Bearer "+tokenA)
+			resp := httptest.NewRecorder()
+			h.ServeHTTP(resp, req)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for client-supplied bundle, got %d body=%s", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestPostBriefGenerateAssemblesBundleServerSide(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantID := uuid.NewString()
+	entityID, statementID, sourceID := seedBriefAssemblyFixture(ctx, t, pool, tenantID, "Acme")
+
+	privPEM, pubPEM, err := auth.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("keys: %v", err)
+	}
+	priv, err := auth.ParsePrivateKeyPEM(privPEM)
+	if err != nil {
+		t.Fatalf("parse private key: %v", err)
+	}
+	pub, err := auth.ParsePublicKeyPEM(pubPEM)
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	token, err := auth.SignRS256(priv, auth.Claims{
+		TenantID:  tenantID,
+		Subject:   "tester",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+
+	h := New(pool, pub, "").Router()
+	req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader([]byte(`{"source_kind":"dossier","entity_id":"`+entityID+`"}`)))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("generate code=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	var rec briefs.Brief
+	if err := json.NewDecoder(resp.Body).Decode(&rec); err != nil {
+		t.Fatalf("decode brief: %v", err)
+	}
+
+	var payload struct {
+		KeyClaims []struct {
+			StatementID string `json:"statement_id"`
+		} `json:"key_claims"`
+		Citations []struct {
+			SourceID string `json:"source_id"`
+		} `json:"citations"`
+	}
+	if err := json.Unmarshal(rec.Payload, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if len(payload.KeyClaims) != 1 || payload.KeyClaims[0].StatementID != statementID {
+		t.Fatalf("key claims=%+v want statement %s", payload.KeyClaims, statementID)
+	}
+	if len(payload.Citations) != 1 || payload.Citations[0].SourceID != sourceID {
+		t.Fatalf("citations=%+v want source %s", payload.Citations, sourceID)
 	}
 }
 
@@ -255,6 +361,67 @@ func TestWriteError_NotFoundDoesNotLeakDetail(t *testing.T) {
 			}
 		})
 	}
+}
+
+func seedBriefAssemblyFixture(ctx context.Context, t *testing.T, pool interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}, tenantID, label string) (entityID, statementID, sourceID string) {
+	t.Helper()
+
+	entityID = uuid.NewString()
+	propertyID := uuid.NewString()
+	statementID = uuid.NewString()
+	sourceID = uuid.NewString()
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Logf("rollback (expected after commit): %v", err)
+		}
+	}()
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		t.Fatalf("set tenant: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO entities (id, tenant_id, label, type_uri)
+		VALUES ($1, $2, $3, 'https://schema.org/Organization')
+	`, entityID, tenantID, label); err != nil {
+		t.Fatalf("insert entity: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO properties (id, slug, label, value_type)
+		VALUES ($1, $2, 'Role', 'string')
+	`, propertyID, "role_"+entityID); err != nil {
+		t.Fatalf("insert property: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statements (id, tenant_id, subject_id, property_id, val_text, confidence)
+		VALUES ($1, $2, $3, $4, 'CEO', 0.900)
+	`, statementID, tenantID, entityID, propertyID); err != nil {
+		t.Fatalf("insert statement: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+		VALUES ($1, $2, $3, $4, 'Acme appointed a CEO.', 'verified', 'Acme leadership')
+	`, sourceID, tenantID, "https://example.com/"+entityID, "hash-"+sourceID); err != nil {
+		t.Fatalf("insert source: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statement_sources (
+			id, statement_id, source_id, excerpt, excerpt_offset_start, excerpt_offset_end, extraction_method, confidence, tenant_id
+		)
+		VALUES (gen_random_uuid(), $1, $2, 'Acme appointed', 0, 14, 'test', 0.950, $3)
+	`, statementID, sourceID, tenantID); err != nil {
+		t.Fatalf("insert statement source: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	return entityID, statementID, sourceID
 }
 
 // TestReadyzReturns503WhenNotReady verifies X7: GET /readyz must return 503

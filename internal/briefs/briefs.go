@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/petersimmons1972/factvault/internal/assembler"
+	"github.com/petersimmons1972/factvault/internal/retrieval"
 )
 
 // SourceKind classifies what produced the brief.
@@ -29,8 +31,25 @@ const (
 	SourceKindStory SourceKind = "story"
 )
 
+var (
+	ErrInvalidSourceKind      = errors.New("briefs: invalid source_kind")
+	ErrMissingEntityID        = errors.New("briefs: entity_id is required for dossier briefs")
+	ErrMissingQuery           = errors.New("briefs: query is required for story briefs")
+	ErrBundleRequired         = errors.New("briefs: bundle is required")
+	ErrBundleTenantMismatch   = errors.New("briefs: bundle tenant mismatch")
+	ErrBundleReferenceInvalid = errors.New("briefs: bundle references unknown or cross-tenant data")
+)
+
 // GenerateRequest carries all inputs needed to generate and store a brief.
 type GenerateRequest struct {
+	SourceKind SourceKind `json:"source_kind"`
+	EntityID   *string    `json:"entity_id,omitempty"`
+	Query      *string    `json:"query,omitempty"`
+}
+
+// GenerateBundleRequest is the internal-only request shape for storing a brief
+// from a pre-assembled bundle.
+type GenerateBundleRequest struct {
 	SourceKind SourceKind        `json:"source_kind"`
 	EntityID   *string           `json:"entity_id,omitempty"`
 	Query      *string           `json:"query,omitempty"`
@@ -297,13 +316,29 @@ func (s Service) tenantTx(ctx context.Context, tenantID string) (pgx.Tx, error) 
 	return tx, nil
 }
 
-// GenerateAndStore generates a brief from req.Bundle and inserts it into evidence_briefs.
-// Returns the stored Brief record with its database-assigned ID.
+// GenerateAndStore assembles a tenant-scoped bundle server-side, generates a
+// brief from it, and inserts it into evidence_briefs.
 func (s Service) GenerateAndStore(ctx context.Context, tenantID string, req GenerateRequest) (Brief, error) {
-	g := BriefGenerator{}
-	payload, err := g.Generate(req.Bundle)
+	bundle, err := s.assembleBundle(ctx, tenantID, req)
 	if err != nil {
-		return Brief{}, fmt.Errorf("briefs: generate: %w", err)
+		return Brief{}, err
+	}
+	return s.GenerateAndStoreBundle(ctx, tenantID, GenerateBundleRequest{
+		SourceKind: req.SourceKind,
+		EntityID:   req.EntityID,
+		Query:      req.Query,
+		Bundle:     bundle,
+	})
+}
+
+// GenerateAndStoreBundle validates a pre-assembled bundle, generates a brief,
+// and inserts it into evidence_briefs.
+func (s Service) GenerateAndStoreBundle(ctx context.Context, tenantID string, req GenerateBundleRequest) (Brief, error) {
+	if err := validateGenerateRequest(req.SourceKind, req.EntityID, req.Query); err != nil {
+		return Brief{}, err
+	}
+	if req.Bundle == nil {
+		return Brief{}, ErrBundleRequired
 	}
 
 	tx, err := s.tenantTx(ctx, tenantID)
@@ -315,6 +350,15 @@ func (s Service) GenerateAndStore(ctx context.Context, tenantID string, req Gene
 			fmt.Fprintf(os.Stderr, "rollback after commit: %v\n", err)
 		}
 	}()
+	if err := validateBundle(ctx, tx, tenantID, req); err != nil {
+		return Brief{}, err
+	}
+
+	g := BriefGenerator{}
+	payload, err := g.Generate(req.Bundle)
+	if err != nil {
+		return Brief{}, fmt.Errorf("briefs: generate: %w", err)
+	}
 
 	var id string
 	err = tx.QueryRow(ctx, `
@@ -336,6 +380,263 @@ func (s Service) GenerateAndStore(ctx context.Context, tenantID string, req Gene
 		EntityID:   req.EntityID,
 		Payload:    payload,
 	}, nil
+}
+
+func (s Service) assembleBundle(ctx context.Context, tenantID string, req GenerateRequest) (*assembler.Bundle, error) {
+	if err := validateGenerateRequest(req.SourceKind, req.EntityID, req.Query); err != nil {
+		return nil, err
+	}
+
+	svc := retrieval.NewService(s.Pool, nil, nil)
+	switch req.SourceKind {
+	case SourceKindDossier:
+		resp, err := svc.Dossier(ctx, tenantID, *req.EntityID)
+		if err != nil {
+			return nil, err
+		}
+		return resp.Bundle, nil
+	case SourceKindStory:
+		resp, err := svc.Story(ctx, tenantID, retrieval.StoryRequest{Query: strings.TrimSpace(*req.Query)})
+		if err != nil {
+			return nil, err
+		}
+		return resp.Bundle, nil
+	default:
+		return nil, ErrInvalidSourceKind
+	}
+}
+
+func validateGenerateRequest(sourceKind SourceKind, entityID, query *string) error {
+	switch sourceKind {
+	case SourceKindDossier:
+		if entityID == nil || strings.TrimSpace(*entityID) == "" {
+			return ErrMissingEntityID
+		}
+	case SourceKindStory:
+		if query == nil || strings.TrimSpace(*query) == "" {
+			return ErrMissingQuery
+		}
+	default:
+		return ErrInvalidSourceKind
+	}
+	return nil
+}
+
+func validateBundle(ctx context.Context, tx pgx.Tx, tenantID string, req GenerateBundleRequest) error {
+	if req.Bundle.TenantID != tenantID {
+		return ErrBundleTenantMismatch
+	}
+	if req.EntityID != nil && req.Bundle.EntityID != *req.EntityID {
+		return ErrBundleReferenceInvalid
+	}
+
+	entityIDs := uniqueStrings(append([]string{req.Bundle.EntityID}, collectEntityIDs(req.Bundle)...))
+	if err := validateUUIDMembership(ctx, tx, tenantID, "entities", "id", entityIDs, false); err != nil {
+		return err
+	}
+	if err := validateUUIDMembership(ctx, tx, tenantID, "statements", "id", collectStatementIDs(req.Bundle), false); err != nil {
+		return err
+	}
+	if err := validateUUIDMembership(ctx, tx, tenantID, "sources", "id", collectSourceIDs(req.Bundle), false); err != nil {
+		return err
+	}
+	if err := validateUUIDMembership(ctx, tx, tenantID, "qualifiers", "id", collectQualifierIDs(req.Bundle), true); err != nil {
+		return err
+	}
+	if err := validateUUIDMembership(ctx, tx, tenantID, "relations", "id", collectRelationIDs(req.Bundle), false); err != nil {
+		return err
+	}
+	if err := validatePropertyMembership(ctx, tx, tenantID, collectPropertySlugs(req.Bundle)); err != nil {
+		return err
+	}
+	if err := validateBundleReferences(req.Bundle); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateUUIDMembership(ctx context.Context, tx pgx.Tx, tenantID, table, column string, ids []string, viaStatement bool) error {
+	ids = uniqueStrings(ids)
+	if len(ids) == 0 {
+		return nil
+	}
+
+	var query string
+	if viaStatement {
+		query = fmt.Sprintf(`
+			SELECT COUNT(DISTINCT t.%s::text)
+			FROM %s t
+			JOIN statements s ON s.id = t.statement_id
+			WHERE s.tenant_id = $1::uuid AND t.%s = ANY($2::uuid[])
+		`, column, table, column)
+	} else {
+		query = fmt.Sprintf(`
+			SELECT COUNT(DISTINCT %s::text)
+			FROM %s
+			WHERE tenant_id = $1::uuid AND %s = ANY($2::uuid[])
+		`, column, table, column)
+	}
+
+	var count int
+	if err := tx.QueryRow(ctx, query, tenantID, ids).Scan(&count); err != nil {
+		return fmt.Errorf("briefs: validate %s: %w", table, err)
+	}
+	if count != len(ids) {
+		return ErrBundleReferenceInvalid
+	}
+	return nil
+}
+
+func validatePropertyMembership(ctx context.Context, tx pgx.Tx, tenantID string, slugs []string) error {
+	slugs = uniqueStrings(slugs)
+	if len(slugs) == 0 {
+		return nil
+	}
+
+	var count int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT slug)
+		FROM properties
+		WHERE slug = ANY($1::text[]) AND (tenant_id = $2::uuid OR tenant_id IS NULL)
+	`, slugs, tenantID).Scan(&count); err != nil {
+		return fmt.Errorf("briefs: validate properties: %w", err)
+	}
+	if count != len(slugs) {
+		return ErrBundleReferenceInvalid
+	}
+	return nil
+}
+
+func validateBundleReferences(b *assembler.Bundle) error {
+	entitySet := make(map[string]struct{}, len(b.Entities))
+	for _, entity := range b.Entities {
+		entitySet[entity.ID] = struct{}{}
+	}
+	if _, ok := entitySet[b.EntityID]; !ok {
+		return ErrBundleReferenceInvalid
+	}
+
+	sourceSet := make(map[string]struct{}, len(b.Sources))
+	for _, source := range b.Sources {
+		sourceSet[source.ID] = struct{}{}
+	}
+
+	statementSet := make(map[string]struct{}, len(b.Statements))
+	for _, stmt := range b.Statements {
+		statementSet[stmt.ID] = struct{}{}
+		if _, ok := entitySet[stmt.EntityID]; !ok {
+			return ErrBundleReferenceInvalid
+		}
+		for _, sourceID := range stmt.SourceIDs {
+			if _, ok := sourceSet[sourceID]; !ok {
+				return ErrBundleReferenceInvalid
+			}
+		}
+	}
+
+	qualifierSet := make(map[string]struct{}, len(b.Qualifiers))
+	for _, qualifier := range b.Qualifiers {
+		qualifierSet[qualifier.ID] = struct{}{}
+		if _, ok := statementSet[qualifier.StatementID]; !ok {
+			return ErrBundleReferenceInvalid
+		}
+	}
+
+	for _, stmt := range b.Statements {
+		for _, qualifierID := range stmt.QualifierIDs {
+			if _, ok := qualifierSet[qualifierID]; !ok {
+				return ErrBundleReferenceInvalid
+			}
+		}
+	}
+
+	for _, relation := range b.Relations {
+		if _, ok := entitySet[relation.SourceEntityID]; !ok {
+			return ErrBundleReferenceInvalid
+		}
+		if _, ok := entitySet[relation.TargetEntityID]; !ok {
+			return ErrBundleReferenceInvalid
+		}
+	}
+
+	return nil
+}
+
+func collectEntityIDs(b *assembler.Bundle) []string {
+	ids := make([]string, 0, len(b.Entities)+len(b.Statements)+len(b.Relations)*2)
+	for _, entity := range b.Entities {
+		ids = append(ids, entity.ID)
+	}
+	for _, stmt := range b.Statements {
+		ids = append(ids, stmt.EntityID)
+	}
+	for _, relation := range b.Relations {
+		ids = append(ids, relation.SourceEntityID, relation.TargetEntityID)
+	}
+	return ids
+}
+
+func collectStatementIDs(b *assembler.Bundle) []string {
+	ids := make([]string, 0, len(b.Statements))
+	for _, stmt := range b.Statements {
+		ids = append(ids, stmt.ID)
+	}
+	return ids
+}
+
+func collectSourceIDs(b *assembler.Bundle) []string {
+	ids := make([]string, 0, len(b.Sources))
+	for _, source := range b.Sources {
+		ids = append(ids, source.ID)
+	}
+	return ids
+}
+
+func collectQualifierIDs(b *assembler.Bundle) []string {
+	ids := make([]string, 0, len(b.Qualifiers))
+	for _, qualifier := range b.Qualifiers {
+		ids = append(ids, qualifier.ID)
+	}
+	return ids
+}
+
+func collectRelationIDs(b *assembler.Bundle) []string {
+	ids := make([]string, 0, len(b.Relations))
+	for _, relation := range b.Relations {
+		ids = append(ids, relation.ID)
+	}
+	return ids
+}
+
+func collectPropertySlugs(b *assembler.Bundle) []string {
+	slugs := make([]string, 0, len(b.Statements)+len(b.Qualifiers))
+	for _, stmt := range b.Statements {
+		slugs = append(slugs, stmt.PropertySlug)
+	}
+	for _, qualifier := range b.Qualifiers {
+		slugs = append(slugs, qualifier.PropertySlug)
+	}
+	return slugs
+}
+
+func uniqueStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
 }
 
 // List returns briefs for tenantID, applying optional SourceKind and EntityID filters.

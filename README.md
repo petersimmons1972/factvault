@@ -165,15 +165,7 @@ Example brief generation payload:
 ```json
 {
   "source_kind": "dossier",
-  "entity_id": "11111111-1111-1111-1111-111111111111",
-  "bundle": {
-    "entity_id": "11111111-1111-1111-1111-111111111111",
-    "tenant_id": "22222222-2222-2222-2222-222222222222",
-    "entities": [],
-    "statements": [],
-    "sources": [],
-    "assembled_at": "2026-01-01T00:00:00Z"
-  }
+  "entity_id": "11111111-1111-1111-1111-111111111111"
 }
 ```
 

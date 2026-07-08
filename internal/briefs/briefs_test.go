@@ -3,6 +3,7 @@ package briefs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -53,24 +54,10 @@ func TestServiceGenerateListGetTenantScoped(t *testing.T) {
 	defer pool.Close()
 	tenantA := uuid.NewString()
 	tenantB := uuid.NewString()
-	entityID := uuid.NewString()
-
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantA); err != nil {
-		t.Fatalf("tenant set: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO entities (id, tenant_id, label, type_uri) VALUES ($1,$2,'Acme','https://schema.org/Organization')`, entityID, tenantA); err != nil {
-		t.Fatalf("insert entity: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	entityID := seedBriefAssemblyFixture(ctx, t, pool, tenantA, "Acme")
 
 	svc := Service{Pool: pool}
-	rec, err := svc.GenerateAndStore(ctx, tenantA, GenerateRequest{SourceKind: SourceKindDossier, EntityID: &entityID, Bundle: testBundle(tenantA)})
+	rec, err := svc.GenerateAndStore(ctx, tenantA, GenerateRequest{SourceKind: SourceKindDossier, EntityID: &entityID})
 	if err != nil {
 		t.Fatalf("generate/store: %v", err)
 	}
@@ -96,29 +83,15 @@ func TestServiceListFilters(t *testing.T) {
 	pool := testdb.Setup(ctx, t)
 	defer pool.Close()
 	tenantID := uuid.NewString()
-	entityA := uuid.NewString()
-	entityB := uuid.NewString()
-
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
-		t.Fatalf("tenant set: %v", err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO entities (id, tenant_id, ext_id, label, type_uri) VALUES ($1,$2,'entity-a','A','https://schema.org/Organization'),($3,$2,'entity-b','B','https://schema.org/Organization')`, entityA, tenantID, entityB); err != nil {
-		t.Fatalf("insert entities: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	entityA := seedBriefAssemblyFixture(ctx, t, pool, tenantID, "Dossier A")
+	entityB := seedBriefAssemblyFixture(ctx, t, pool, tenantID, "SEC Investigations")
 
 	svc := Service{Pool: pool}
-	if _, err := svc.GenerateAndStore(ctx, tenantID, GenerateRequest{SourceKind: SourceKindDossier, EntityID: &entityA, Bundle: testBundle(tenantID)}); err != nil {
+	if _, err := svc.GenerateAndStore(ctx, tenantID, GenerateRequest{SourceKind: SourceKindDossier, EntityID: &entityA}); err != nil {
 		t.Fatalf("store dossier: %v", err)
 	}
 	q := "sec investigations"
-	if _, err := svc.GenerateAndStore(ctx, tenantID, GenerateRequest{SourceKind: SourceKindStory, EntityID: &entityB, Query: &q, Bundle: testBundle(tenantID)}); err != nil {
+	if _, err := svc.GenerateAndStore(ctx, tenantID, GenerateRequest{SourceKind: SourceKindStory, EntityID: &entityB, Query: &q}); err != nil {
 		t.Fatalf("store story: %v", err)
 	}
 
@@ -138,4 +111,117 @@ func TestServiceListFilters(t *testing.T) {
 	if len(rows) != 1 || rows[0].EntityID == nil || *rows[0].EntityID != entityB {
 		t.Fatalf("unexpected entity filter rows=%+v", rows)
 	}
+}
+
+func TestGenerateAndStoreBundleRejectsTenantMismatch(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantA := uuid.NewString()
+	tenantB := uuid.NewString()
+	entityID := seedBriefAssemblyFixture(ctx, t, pool, tenantA, "Acme")
+
+	svc := Service{Pool: pool}
+	_, err := svc.GenerateAndStoreBundle(ctx, tenantA, GenerateBundleRequest{
+		SourceKind: SourceKindDossier,
+		EntityID:   &entityID,
+		Bundle: &assembler.Bundle{
+			TenantID: tenantB,
+			EntityID: entityID,
+			Entities: []assembler.BundleEntity{{ID: entityID, Name: "Acme", TypeURI: "https://schema.org/Organization"}},
+		},
+	})
+	if !errors.Is(err, ErrBundleTenantMismatch) {
+		t.Fatalf("expected ErrBundleTenantMismatch, got %v", err)
+	}
+}
+
+func TestGenerateAndStoreBundleRejectsCrossTenantReferences(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantA := uuid.NewString()
+	tenantB := uuid.NewString()
+	entityA := seedBriefAssemblyFixture(ctx, t, pool, tenantA, "Tenant A")
+	entityB := seedBriefAssemblyFixture(ctx, t, pool, tenantB, "Tenant B")
+
+	svc := Service{Pool: pool}
+	_, err := svc.GenerateAndStoreBundle(ctx, tenantA, GenerateBundleRequest{
+		SourceKind: SourceKindDossier,
+		EntityID:   &entityA,
+		Bundle: &assembler.Bundle{
+			TenantID: tenantA,
+			EntityID: entityA,
+			Entities: []assembler.BundleEntity{
+				{ID: entityA, Name: "Tenant A", TypeURI: "https://schema.org/Organization"},
+				{ID: entityB, Name: "Tenant B", TypeURI: "https://schema.org/Organization"},
+			},
+		},
+	})
+	if !errors.Is(err, ErrBundleReferenceInvalid) {
+		t.Fatalf("expected ErrBundleReferenceInvalid, got %v", err)
+	}
+}
+
+func seedBriefAssemblyFixture(ctx context.Context, t *testing.T, pool interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}, tenantID, label string) string {
+	t.Helper()
+
+	entityID := uuid.NewString()
+	propertyID := uuid.NewString()
+	statementID := uuid.NewString()
+	sourceID := uuid.NewString()
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Logf("rollback (expected after commit): %v", err)
+		}
+	}()
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		t.Fatalf("tenant set: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO entities (id, tenant_id, label, type_uri)
+		VALUES ($1, $2, $3, 'https://schema.org/Organization')
+	`, entityID, tenantID, label); err != nil {
+		t.Fatalf("insert entity: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO properties (id, slug, label, value_type)
+		VALUES ($1, $2, 'Role', 'string')
+	`, propertyID, "role_"+entityID); err != nil {
+		t.Fatalf("insert property: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statements (id, tenant_id, subject_id, property_id, val_text, confidence)
+		VALUES ($1, $2, $3, $4, 'CEO', 0.900)
+	`, statementID, tenantID, entityID, propertyID); err != nil {
+		t.Fatalf("insert statement: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+		VALUES ($1, $2, $3, $4, 'Acme appointed a CEO.', 'verified', 'Acme leadership')
+	`, sourceID, tenantID, "https://example.com/"+entityID, "hash-"+sourceID); err != nil {
+		t.Fatalf("insert source: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statement_sources (
+			id, statement_id, source_id, excerpt, excerpt_offset_start, excerpt_offset_end, extraction_method, confidence, tenant_id
+		)
+		VALUES (gen_random_uuid(), $1, $2, 'Acme appointed', 0, 14, 'test', 0.950, $3)
+	`, statementID, sourceID, tenantID); err != nil {
+		t.Fatalf("insert statement source: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	return entityID
 }

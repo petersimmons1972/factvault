@@ -44,14 +44,14 @@ func newBriefGenerateCmd(dsn, tenantID *string) *cobra.Command {
 				return err
 			}
 			service := briefs.Service{Pool: pool}
-			req := briefs.GenerateRequest{SourceKind: briefs.SourceKind(sourceKind), Bundle: bundle}
+			req := briefs.GenerateBundleRequest{SourceKind: briefs.SourceKind(sourceKind), Bundle: bundle}
 			if entityID != "" {
 				req.EntityID = &entityID
 			}
 			if query != "" {
 				req.Query = &query
 			}
-			rec, err := service.GenerateAndStore(cmd.Context(), tenant, req)
+			rec, err := service.GenerateAndStoreBundle(cmd.Context(), tenant, req)
 			if err != nil {
 				return err
 			}

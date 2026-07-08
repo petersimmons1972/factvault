@@ -21,7 +21,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/petersimmons1972/factvault/internal/assembler"
 	"github.com/petersimmons1972/factvault/internal/briefs"
 	"github.com/petersimmons1972/factvault/internal/collectors"
 	"github.com/petersimmons1972/factvault/internal/db"
@@ -223,13 +222,12 @@ func TestRLSRestrictedBriefsTenantIsolation(t *testing.T) {
 
 	tenantA := uuid.NewString()
 	tenantB := uuid.NewString()
-	query := "acme expansion"
+	entityID := seedRestrictedBriefFixture(ctx, t, pool, tenantA, "Restricted Acme")
 	svc := briefs.Service{Pool: pool}
 
 	rec, err := svc.GenerateAndStore(ctx, tenantA, briefs.GenerateRequest{
-		SourceKind: briefs.SourceKindStory,
-		Query:      &query,
-		Bundle:     rlsTestBundle(tenantA),
+		SourceKind: briefs.SourceKindDossier,
+		EntityID:   &entityID,
 	})
 	if err != nil {
 		t.Fatalf("GenerateAndStore: %v", err)
@@ -443,26 +441,48 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func rlsTestBundle(tenantID string) *assembler.Bundle {
-	return &assembler.Bundle{
-		TenantID: tenantID,
-		EntityID: uuid.NewString(),
-		Statements: []assembler.BundleStatement{
-			{
-				ID:           uuid.NewString(),
-				EntityID:     uuid.NewString(),
-				PropertySlug: "role",
-				Value:        "CEO",
-				Confidence:   0.9,
-				SourceIDs:    []string{uuid.NewString()},
-			},
-		},
-		Sources: []assembler.BundleSource{
-			{
-				ID:                 uuid.NewString(),
-				URL:                "https://example.com/brief",
-				VerificationStatus: "verified",
-			},
-		},
-	}
+func seedRestrictedBriefFixture(ctx context.Context, t *testing.T, pool *pgxpool.Pool, tenantID, label string) string {
+	t.Helper()
+
+	entityID := uuid.NewString()
+	propertyID := uuid.NewString()
+	statementID := uuid.NewString()
+	sourceID := uuid.NewString()
+
+	withTenantTx(ctx, t, pool, tenantID, func(txCtx context.Context, tx pgx.Tx) {
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO entities (id, tenant_id, label, type_uri)
+			VALUES ($1, $2::uuid, $3, 'https://schema.org/Organization')
+		`, entityID, tenantID, label); err != nil {
+			t.Fatalf("insert entity: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO properties (id, slug, label, value_type)
+			VALUES ($1, $2, 'Role', 'string')
+		`, propertyID, "role_"+entityID); err != nil {
+			t.Fatalf("insert property: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO statements (id, tenant_id, subject_id, property_id, val_text, confidence)
+			VALUES ($1, $2::uuid, $3, $4, 'CEO', 0.900)
+		`, statementID, tenantID, entityID, propertyID); err != nil {
+			t.Fatalf("insert statement: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+			VALUES ($1, $2::uuid, $3, $4, 'Restricted Acme appointed a CEO.', 'verified', 'Restricted leadership')
+		`, sourceID, tenantID, "https://example.com/restricted/"+entityID, "hash-"+sourceID); err != nil {
+			t.Fatalf("insert source: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO statement_sources (
+				id, statement_id, source_id, excerpt, excerpt_offset_start, excerpt_offset_end, extraction_method, confidence, tenant_id
+			)
+			VALUES (gen_random_uuid(), $1, $2, 'Restricted CEO', 0, 14, 'test', 0.950, $3::uuid)
+		`, statementID, sourceID, tenantID); err != nil {
+			t.Fatalf("insert statement source: %v", err)
+		}
+	})
+
+	return entityID
 }

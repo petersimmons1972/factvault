@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -150,7 +151,9 @@ func (s *Server) postFactsQuery(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) postBriefGenerate(w http.ResponseWriter, r *http.Request) {
 	var req briefs.GenerateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeProblem(w, http.StatusBadRequest, "invalid request body", err.Error())
 		return
 	}
@@ -171,7 +174,42 @@ func (s *Server) postBriefGenerate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rec, err := (briefs.Service{Pool: s.Service.Pool}).GenerateAndStore(r.Context(), claims.TenantID, req)
+
+	var bundle *assembler.Bundle
+	switch req.SourceKind {
+	case briefs.SourceKindDossier:
+		if req.EntityID == nil || strings.TrimSpace(*req.EntityID) == "" {
+			writeProblem(w, http.StatusBadRequest, "entity_id is required for dossier briefs", "")
+			return
+		}
+		resp, err := s.Service.Dossier(r.Context(), claims.TenantID, *req.EntityID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		bundle = resp.Bundle
+	case briefs.SourceKindStory:
+		if req.Query == nil || strings.TrimSpace(*req.Query) == "" {
+			writeProblem(w, http.StatusBadRequest, "query is required for story briefs", "")
+			return
+		}
+		resp, err := s.Service.Story(r.Context(), claims.TenantID, retrieval.StoryRequest{Query: strings.TrimSpace(*req.Query)})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		bundle = resp.Bundle
+	default:
+		writeProblem(w, http.StatusBadRequest, "invalid source_kind", "")
+		return
+	}
+
+	rec, err := (briefs.Service{Pool: s.Service.Pool}).GenerateAndStoreBundle(r.Context(), claims.TenantID, briefs.GenerateBundleRequest{
+		SourceKind: req.SourceKind,
+		EntityID:   req.EntityID,
+		Query:      req.Query,
+		Bundle:     bundle,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -240,6 +278,10 @@ func writeError(w http.ResponseWriter, err error) {
 		writeProblem(w, http.StatusNotFound, "not found", "")
 	case errors.Is(err, assembler.ErrInvalidDepth), errors.Is(err, assembler.ErrInvalidEntityCount):
 		writeProblem(w, http.StatusBadRequest, "bad request", err.Error())
+	case errors.Is(err, briefs.ErrInvalidSourceKind), errors.Is(err, briefs.ErrMissingEntityID), errors.Is(err, briefs.ErrMissingQuery):
+		writeProblem(w, http.StatusBadRequest, "bad request", err.Error())
+	case errors.Is(err, briefs.ErrBundleTenantMismatch), errors.Is(err, briefs.ErrBundleReferenceInvalid), errors.Is(err, briefs.ErrBundleRequired):
+		writeProblem(w, http.StatusForbidden, "forbidden", "")
 	default:
 		corrID := uuid.NewString()
 		fmt.Fprintf(os.Stderr, "error [%s]: %v\n", corrID, err)
