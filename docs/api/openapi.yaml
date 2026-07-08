@@ -172,7 +172,7 @@ components:
           type: number
     GenerateBriefRequest:
       type: object
-      required: [source_kind, bundle]
+      required: [source_kind]
       properties:
         source_kind:
           type: string
@@ -180,13 +180,10 @@ components:
         entity_id:
           type: string
           format: uuid
-          description: required when source_kind is dossier
+          description: required when source_kind is dossier; server assembles the tenant-scoped dossier bundle
         query:
           type: string
-          description: required when source_kind is story
-        bundle:
-          type: object
-          description: dossier/story bundle JSON payload
+          description: required when source_kind is story; server assembles the tenant-scoped story bundle
     EvidenceBrief:
       type: object
       properties:

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/petersimmons1972/factvault/internal/assembler"
 	"github.com/petersimmons1972/factvault/internal/auth"
+	"github.com/petersimmons1972/factvault/internal/briefs"
 	"github.com/petersimmons1972/factvault/internal/testdb"
 )
 
@@ -121,7 +123,7 @@ func TestBriefRoutesTenantScoped(t *testing.T) {
 	}
 
 	h := New(pool, pub, "").Router()
-	body := []byte(`{"source_kind":"dossier","entity_id":"` + entityID + `","bundle":{"entity_id":"` + entityID + `","tenant_id":"` + tenantID + `","entities":[],"statements":[],"sources":[],"assembled_at":"2026-01-01T00:00:00Z"}}`)
+	body := []byte(`{"source_kind":"dossier","entity_id":"` + entityID + `"}`)
 	req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp := httptest.NewRecorder()
@@ -137,6 +139,194 @@ func TestBriefRoutesTenantScoped(t *testing.T) {
 	if listResp.Code != http.StatusOK {
 		t.Fatalf("list code=%d body=%s", listResp.Code, listResp.Body.String())
 	}
+}
+
+func TestPostBriefGenerateRejectsClientForgedBundle(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantID := uuid.NewString()
+	entityID := uuid.NewString()
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO entities (id, tenant_id, label, type_uri)
+		VALUES ($1, $2, 'Acme', 'https://schema.org/Organization')
+	`, entityID, tenantID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert entity: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	token, pub := mustTokenForTenant(t, tenantID)
+	h := New(pool, pub, "").Router()
+
+	body := []byte(`{
+		"source_kind":"dossier",
+		"entity_id":"` + entityID + `",
+		"bundle":{
+			"entity_id":"` + entityID + `",
+			"tenant_id":"` + uuid.NewString() + `",
+			"entities":[],
+			"statements":[],
+			"sources":[],
+			"assembled_at":"2026-01-01T00:00:00Z"
+		}
+	}`)
+	req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for client-supplied bundle, got %d body=%s", resp.Code, resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), "bundle") {
+		t.Fatalf("expected response to mention rejected bundle field, body=%s", resp.Body.String())
+	}
+}
+
+func TestPostBriefGenerateAssemblesBundleServerSide(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Setup(ctx, t)
+	defer pool.Close()
+
+	tenantID := uuid.NewString()
+	entityID := uuid.NewString()
+	propertyID := uuid.NewString()
+	statementID := uuid.NewString()
+	sourceID := uuid.NewString()
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO entities (id, tenant_id, label, type_uri)
+		VALUES ($1, $2, 'Acme', 'https://schema.org/Organization')
+	`, entityID, tenantID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert entity: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO properties (id, tenant_id, slug, label, value_type)
+		VALUES ($1, $2, 'role', 'Role', 'string')
+	`, propertyID, tenantID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert property: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statements (id, tenant_id, subject_id, property_id, val_text, confidence)
+		VALUES ($1, $2, $3, $4, 'CEO', 0.9)
+	`, statementID, tenantID, entityID, propertyID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert statement: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+		VALUES ($1, $2, 'https://example.com/acme-ceo', 'hash-acme-ceo', 'Acme CEO filing excerpt', 'verified', 'Acme CEO filing')
+	`, sourceID, tenantID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert source: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO statement_sources (
+			statement_id, source_id, excerpt, excerpt_offset_start, excerpt_offset_end,
+			extraction_method, tenant_id
+		)
+		VALUES ($1, $2, 'Acme CEO filing excerpt', 0, 22, 'test', $3)
+	`, statementID, sourceID, tenantID); err != nil {
+		if rbErr := tx.Rollback(ctx); rbErr != nil {
+			t.Logf("rollback: %v", rbErr)
+		}
+		t.Fatalf("insert statement source: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	token, pub := mustTokenForTenant(t, tenantID)
+	h := New(pool, pub, "").Router()
+
+	body := []byte(`{"source_kind":"dossier","entity_id":"` + entityID + `"}`)
+	req := httptest.NewRequest(http.MethodPost, "/briefs/generate", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("generate code=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	var rec briefs.Brief
+	if err := json.NewDecoder(resp.Body).Decode(&rec); err != nil {
+		t.Fatalf("decode brief: %v", err)
+	}
+	if rec.ID == "" {
+		t.Fatal("expected stored brief id")
+	}
+
+	var payload struct {
+		KeyClaims []struct {
+			StatementID string `json:"statement_id"`
+			Value       string `json:"value"`
+		} `json:"key_claims"`
+		Citations []struct {
+			SourceID string `json:"source_id"`
+			URL      string `json:"url"`
+		} `json:"citations"`
+	}
+	if err := json.Unmarshal(rec.Payload, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if len(payload.KeyClaims) != 1 || payload.KeyClaims[0].StatementID != statementID || payload.KeyClaims[0].Value != "CEO" {
+		t.Fatalf("unexpected key_claims payload=%+v", payload.KeyClaims)
+	}
+	if len(payload.Citations) != 1 || payload.Citations[0].SourceID != sourceID || payload.Citations[0].URL != "https://example.com/acme-ceo" {
+		t.Fatalf("unexpected citations payload=%+v", payload.Citations)
+	}
+}
+
+func mustTokenForTenant(t *testing.T, tenantID string) (string, *rsa.PublicKey) {
+	t.Helper()
+
+	privPEM, pubPEM, err := auth.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("keys: %v", err)
+	}
+	priv, err := auth.ParsePrivateKeyPEM(privPEM)
+	if err != nil {
+		t.Fatalf("parse private key: %v", err)
+	}
+	pub, err := auth.ParsePublicKeyPEM(pubPEM)
+	if err != nil {
+		t.Fatalf("parse public key: %v", err)
+	}
+	token, err := auth.SignRS256(priv, auth.Claims{
+		TenantID:  tenantID,
+		Subject:   "tester",
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	return token, pub
 }
 
 // TestPostBriefGenerate_ForeignEntityIDRejected verifies A-10: posting to
