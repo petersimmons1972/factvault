@@ -90,3 +90,139 @@ func TestTenantContext_RLSFiltersRows(t *testing.T) {
 		t.Fatalf("unexpected labels: %v", labels)
 	}
 }
+
+func TestTenantContext_PropertiesIncludeGlobalRows(t *testing.T) {
+	pool := testdb.New(t)
+	setup := context.Background()
+	tenantA := mustUUID(t, "33333333-3333-3333-3333-333333333333")
+	tenantB := mustUUID(t, "44444444-4444-4444-4444-444444444444")
+
+	_, err := pool.Exec(setup, `
+		INSERT INTO properties (tenant_id, slug, label, value_type)
+		VALUES
+			($1, 'tenant_a_only', 'Tenant A only', 'string'),
+			($2, 'tenant_b_only', 'Tenant B only', 'string'),
+			(NULL, 'date', 'Date', 'date')
+	`, tenantA, tenantB)
+	if err != nil {
+		t.Fatalf("setup properties: %v", err)
+	}
+
+	ctx := db.WithPool(context.Background(), pool)
+	ctx, tx, err := db.TenantContext(ctx, tenantA)
+	if err != nil {
+		t.Fatalf("TenantContext: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Logf("rollback (expected after commit): %v", err)
+		}
+	}()
+
+	rows, err := tx.Query(ctx, "SELECT slug FROM properties ORDER BY slug")
+	if err != nil {
+		t.Fatalf("query properties: %v", err)
+	}
+	defer rows.Close()
+
+	var slugs []string
+	for rows.Next() {
+		var slug string
+		if err := rows.Scan(&slug); err != nil {
+			t.Fatalf("scan property slug: %v", err)
+		}
+		slugs = append(slugs, slug)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+
+	if len(slugs) != 2 || slugs[0] != "date" || slugs[1] != "tenant_a_only" {
+		t.Fatalf("unexpected property slugs: %v", slugs)
+	}
+}
+
+func TestTenantContext_GlobalPropertiesAreImmutable(t *testing.T) {
+	pool := testdb.New(t)
+	setup := context.Background()
+	tenantA := mustUUID(t, "55555555-5555-5555-5555-555555555555")
+
+	var globalID string
+	if err := pool.QueryRow(setup, `
+		INSERT INTO properties (tenant_id, slug, label, value_type)
+		VALUES (NULL, 'global_date', 'Global date', 'date')
+		RETURNING id::text
+	`).Scan(&globalID); err != nil {
+		t.Fatalf("insert global property: %v", err)
+	}
+
+	t.Run("insert global denied", func(t *testing.T) {
+		ctx := db.WithPool(context.Background(), pool)
+		ctx, tx, err := db.TenantContext(ctx, tenantA)
+		if err != nil {
+			t.Fatalf("TenantContext: %v", err)
+		}
+		defer func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Logf("rollback (expected after commit): %v", err)
+			}
+		}()
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO properties (tenant_id, slug, label, value_type)
+			VALUES (NULL, 'blocked_global', 'Blocked global', 'string')
+		`); err == nil {
+			t.Fatal("expected inserting a global property as app_user to fail")
+		}
+	})
+
+	t.Run("update global denied", func(t *testing.T) {
+		ctx := db.WithPool(context.Background(), pool)
+		ctx, tx, err := db.TenantContext(ctx, tenantA)
+		if err != nil {
+			t.Fatalf("TenantContext: %v", err)
+		}
+		defer func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Logf("rollback (expected after commit): %v", err)
+			}
+		}()
+
+		tag, err := tx.Exec(ctx, "UPDATE properties SET label = 'Mutated' WHERE id = $1::uuid", globalID)
+		if err != nil {
+			t.Fatalf("update global property: %v", err)
+		}
+		if tag.RowsAffected() != 0 {
+			t.Fatalf("update affected %d rows, want 0", tag.RowsAffected())
+		}
+	})
+
+	t.Run("delete global denied", func(t *testing.T) {
+		ctx := db.WithPool(context.Background(), pool)
+		ctx, tx, err := db.TenantContext(ctx, tenantA)
+		if err != nil {
+			t.Fatalf("TenantContext: %v", err)
+		}
+		defer func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Logf("rollback (expected after commit): %v", err)
+			}
+		}()
+
+		tag, err := tx.Exec(ctx, "DELETE FROM properties WHERE id = $1::uuid", globalID)
+		if err != nil {
+			t.Fatalf("delete global property: %v", err)
+		}
+		if tag.RowsAffected() != 0 {
+			t.Fatalf("delete affected %d rows, want 0", tag.RowsAffected())
+		}
+	})
+
+	var label string
+	if err := pool.QueryRow(setup, "SELECT label FROM properties WHERE id = $1::uuid", globalID).Scan(&label); err != nil {
+		t.Fatalf("select global property: %v", err)
+	}
+	if label != "Global date" {
+		t.Fatalf("label=%q want %q", label, "Global date")
+	}
+}

@@ -327,6 +327,90 @@ func TestRLSRestrictedExtractOnceDoesNotHoldIdleTransactionDuringLLMCall(t *test
 	}
 }
 
+func TestRLSRestrictedExtractOnceReusesGlobalProperty(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.RestrictedPool(ctx, t, restrictedAppName)
+	assertRestrictedRoleNoBypassRLS(ctx, t, pool)
+
+	seedPool := testdb.New(t)
+	tenantID := uuid.NewString()
+	sourceID := uuid.NewString()
+	globalPropertyID := uuid.NewString()
+	rawText := "Acme Corp launched on 2024-03-01."
+
+	if _, err := seedPool.Exec(ctx, `
+		INSERT INTO properties (id, tenant_id, slug, label, value_type)
+		VALUES ($1, NULL, 'date', 'Date', 'date')
+	`, globalPropertyID); err != nil {
+		t.Fatalf("insert global property: %v", err)
+	}
+
+	withTenantTx(ctx, t, pool, tenantID, func(txCtx context.Context, tx pgx.Tx) {
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+			VALUES ($1, $2::uuid, $3, $4, $5, 'archived', 'Acme launch')
+		`, sourceID, tenantID, "https://example.com/restricted/global-property", "global-property-hash", rawText); err != nil {
+			t.Fatalf("insert archived source: %v", err)
+		}
+	})
+
+	pipeline := &workers.FactPipeline{
+		DB: pool,
+		Deterministic: fixedRLSExtractor{facts: []extractors.ExtractedFact{
+			{
+				SubjectText:        "Acme Corp",
+				PropertySlug:       "Date",
+				Value:              "2024-03-01",
+				ValueType:          "date",
+				Excerpt:            rawText,
+				ExcerptOffsetStart: 0,
+				ExcerptOffsetEnd:   len([]rune(rawText)),
+				ExtractionMethod:   "deterministic:test",
+			},
+		}},
+	}
+
+	if err := pipeline.ExtractOnce(ctx, tenantID, 10); err != nil {
+		t.Fatalf("ExtractOnce: %v", err)
+	}
+
+	withTenantTx(ctx, t, pool, tenantID, func(txCtx context.Context, tx pgx.Tx) {
+		var propertyID string
+		var slug string
+		var isGlobal bool
+		if err := tx.QueryRow(txCtx, `
+			SELECT p.id::text, p.slug, p.tenant_id IS NULL
+			FROM statements s
+			JOIN properties p ON p.id = s.property_id
+			WHERE s.tenant_id = $1::uuid
+			LIMIT 1
+		`, tenantID).Scan(&propertyID, &slug, &isGlobal); err != nil {
+			t.Fatalf("select statement property: %v", err)
+		}
+		if propertyID != globalPropertyID {
+			t.Fatalf("statement property_id=%q want global %q", propertyID, globalPropertyID)
+		}
+		if slug != "date" {
+			t.Fatalf("statement property slug=%q want date", slug)
+		}
+		if !isGlobal {
+			t.Fatal("expected statement to reference a global property")
+		}
+
+		var tenantPropertyCount int
+		if err := tx.QueryRow(txCtx, `
+			SELECT count(*)
+			FROM properties
+			WHERE tenant_id = $1::uuid AND slug = 'date'
+		`, tenantID).Scan(&tenantPropertyCount); err != nil {
+			t.Fatalf("count tenant date properties: %v", err)
+		}
+		if tenantPropertyCount != 0 {
+			t.Fatalf("tenant-scoped date properties=%d want 0", tenantPropertyCount)
+		}
+	})
+}
+
 type legacySourcePipeline struct {
 	DB *pgxpool.Pool
 }
@@ -355,6 +439,14 @@ type noopExtractor struct{}
 
 func (noopExtractor) Extract(context.Context, *db.Source, string) ([]extractors.ExtractedFact, error) {
 	return nil, nil
+}
+
+type fixedRLSExtractor struct {
+	facts []extractors.ExtractedFact
+}
+
+func (f fixedRLSExtractor) Extract(context.Context, *db.Source, string) ([]extractors.ExtractedFact, error) {
+	return f.facts, nil
 }
 
 type slowLLMStub struct {

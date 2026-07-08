@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	pgvector "github.com/pgvector/pgvector-go"
 
+	"github.com/petersimmons1972/factvault/internal/db"
 	"github.com/petersimmons1972/factvault/internal/store"
 	"github.com/petersimmons1972/factvault/internal/testdb"
 )
@@ -31,6 +32,46 @@ func TestPostgresStoreWrapsSQLCQueries(t *testing.T) {
 	}
 	if len(entities) != 1 || entities[0].Label != "Acme" {
 		t.Fatalf("expected wrapped sqlc query to return Acme, got %#v", entities)
+	}
+}
+
+func TestPostgresStoreListPropertiesByTenant_IncludesGlobalUnderRLS(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.New(t)
+	restrictedPool := testdb.RestrictedPool(ctx, t, "factvault-store-properties")
+	tenantID := uuidFromString("00000000-0000-0000-0000-000000000191")
+	otherTenantID := uuidFromString("00000000-0000-0000-0000-000000000291")
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO properties (tenant_id, slug, label, value_type)
+		VALUES
+			($1, 'founded', 'Founded', 'date'),
+			($2, 'ticker', 'Ticker', 'string'),
+			(NULL, 'date', 'Date', 'date')
+	`, tenantID, otherTenantID); err != nil {
+		t.Fatalf("insert properties: %v", err)
+	}
+
+	txCtx := db.WithPool(ctx, restrictedPool)
+	txCtx, tx, err := db.TenantContext(txCtx, tenantID)
+	if err != nil {
+		t.Fatalf("TenantContext: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(txCtx); err != nil {
+			t.Logf("rollback (expected after commit): %v", err)
+		}
+	}()
+
+	properties, err := NewWithDBTX(tx).ListPropertiesByTenant(txCtx, tenantID)
+	if err != nil {
+		t.Fatalf("ListPropertiesByTenant: %v", err)
+	}
+	if len(properties) != 2 {
+		t.Fatalf("expected tenant plus global properties, got %#v", properties)
+	}
+	if properties[0].Slug != "date" || properties[1].Slug != "founded" {
+		t.Fatalf("unexpected property order/contents: %#v", properties)
 	}
 }
 
