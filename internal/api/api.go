@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -149,14 +150,38 @@ func (s *Server) postFactsQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) postBriefGenerate(w http.ResponseWriter, r *http.Request) {
-	var req briefs.GenerateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	type generateBriefAPIRequest struct {
+		SourceKind briefs.SourceKind `json:"source_kind"`
+		EntityID   *string           `json:"entity_id,omitempty"`
+		Query      *string           `json:"query,omitempty"`
+	}
+
+	var req generateBriefAPIRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeProblem(w, http.StatusBadRequest, "invalid request body", err.Error())
 		return
 	}
 	claims := ClaimsFromContext(r.Context())
-	// A-10: validate that entity_id, if provided, belongs to the calling tenant.
-	if req.EntityID != nil {
+	if req.SourceKind != briefs.SourceKindDossier && req.SourceKind != briefs.SourceKindStory {
+		writeProblem(w, http.StatusBadRequest, "invalid request body", "source_kind must be dossier or story")
+		return
+	}
+
+	var bundle *assembler.Bundle
+	switch req.SourceKind {
+	case briefs.SourceKindDossier:
+		if req.EntityID == nil || strings.TrimSpace(*req.EntityID) == "" {
+			writeProblem(w, http.StatusBadRequest, "invalid request body", "entity_id is required for dossier briefs")
+			return
+		}
+		if req.Query != nil && strings.TrimSpace(*req.Query) != "" {
+			writeProblem(w, http.StatusBadRequest, "invalid request body", "query is not allowed for dossier briefs")
+			return
+		}
+
+		// A-10: validate that entity_id, if provided, belongs to the calling tenant.
 		var exists bool
 		err := s.Service.Pool.QueryRow(r.Context(),
 			"SELECT EXISTS(SELECT 1 FROM entities WHERE id=$1::uuid AND tenant_id=$2::uuid)",
@@ -170,8 +195,36 @@ func (s *Server) postBriefGenerate(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusForbidden, "entity_id does not belong to tenant", "")
 			return
 		}
+		resp, err := s.Service.Dossier(r.Context(), claims.TenantID, *req.EntityID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		bundle = resp.Bundle
+	case briefs.SourceKindStory:
+		if req.Query == nil || strings.TrimSpace(*req.Query) == "" {
+			writeProblem(w, http.StatusBadRequest, "invalid request body", "query is required for story briefs")
+			return
+		}
+		if req.EntityID != nil && strings.TrimSpace(*req.EntityID) != "" {
+			writeProblem(w, http.StatusBadRequest, "invalid request body", "entity_id is not allowed for story briefs")
+			return
+		}
+		resp, err := s.Service.Story(r.Context(), claims.TenantID, retrieval.StoryRequest{Query: *req.Query})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		bundle = resp.Bundle
 	}
-	rec, err := (briefs.Service{Pool: s.Service.Pool}).GenerateAndStore(r.Context(), claims.TenantID, req)
+
+	serviceReq := briefs.GenerateRequest{
+		SourceKind: req.SourceKind,
+		EntityID:   req.EntityID,
+		Query:      req.Query,
+		Bundle:     bundle,
+	}
+	rec, err := (briefs.Service{Pool: s.Service.Pool}).GenerateAndStore(r.Context(), claims.TenantID, serviceReq)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -239,6 +292,8 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, assembler.ErrEntityNotFound), errors.Is(err, pgx.ErrNoRows):
 		writeProblem(w, http.StatusNotFound, "not found", "")
 	case errors.Is(err, assembler.ErrInvalidDepth), errors.Is(err, assembler.ErrInvalidEntityCount):
+		writeProblem(w, http.StatusBadRequest, "bad request", err.Error())
+	case errors.Is(err, briefs.ErrInvalidGenerateRequest), errors.Is(err, briefs.ErrBundleTenantMismatch), errors.Is(err, briefs.ErrBundleReferenceInvalid):
 		writeProblem(w, http.StatusBadRequest, "bad request", err.Error())
 	default:
 		corrID := uuid.NewString()

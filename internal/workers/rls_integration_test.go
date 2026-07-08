@@ -225,11 +225,12 @@ func TestRLSRestrictedBriefsTenantIsolation(t *testing.T) {
 	tenantB := uuid.NewString()
 	query := "acme expansion"
 	svc := briefs.Service{Pool: pool}
+	bundle := restrictedBriefBundle(ctx, t, pool, tenantA)
 
 	rec, err := svc.GenerateAndStore(ctx, tenantA, briefs.GenerateRequest{
 		SourceKind: briefs.SourceKindStory,
 		Query:      &query,
-		Bundle:     rlsTestBundle(tenantA),
+		Bundle:     bundle,
 	})
 	if err != nil {
 		t.Fatalf("GenerateAndStore: %v", err)
@@ -535,26 +536,58 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func rlsTestBundle(tenantID string) *assembler.Bundle {
-	return &assembler.Bundle{
-		TenantID: tenantID,
-		EntityID: uuid.NewString(),
-		Statements: []assembler.BundleStatement{
-			{
-				ID:           uuid.NewString(),
-				EntityID:     uuid.NewString(),
-				PropertySlug: "role",
-				Value:        "CEO",
-				Confidence:   0.9,
-				SourceIDs:    []string{uuid.NewString()},
-			},
-		},
-		Sources: []assembler.BundleSource{
-			{
-				ID:                 uuid.NewString(),
-				URL:                "https://example.com/brief",
-				VerificationStatus: "verified",
-			},
-		},
-	}
+func restrictedBriefBundle(ctx context.Context, t *testing.T, pool *pgxpool.Pool, tenantID string) *assembler.Bundle {
+	t.Helper()
+
+	entityID := uuid.NewString()
+	propertyID := uuid.NewString()
+	propertySlug := "role-" + propertyID[:8]
+	statementID := uuid.NewString()
+	sourceID := uuid.NewString()
+
+	withTenantTx(ctx, t, pool, tenantID, func(txCtx context.Context, tx pgx.Tx) {
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO entities (id, tenant_id, label, type_uri)
+			VALUES ($1, $2::uuid, 'Restricted Acme', 'https://schema.org/Organization')
+		`, entityID, tenantID); err != nil {
+			t.Fatalf("insert entity: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO properties (id, tenant_id, slug, label, value_type)
+			VALUES ($1, $2::uuid, $3, 'Role', 'string')
+		`, propertyID, tenantID, propertySlug); err != nil {
+			t.Fatalf("insert property: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO statements (id, tenant_id, subject_id, property_id, val_text, confidence)
+			VALUES ($1, $2::uuid, $3, $4, 'CEO', 0.9)
+		`, statementID, tenantID, entityID, propertyID); err != nil {
+			t.Fatalf("insert statement: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO sources (id, tenant_id, url, content_hash, raw_text, status, title)
+			VALUES ($1, $2::uuid, $3, $4, 'restricted brief excerpt', 'verified', 'Restricted Brief')
+		`, sourceID, tenantID, "https://example.com/restricted-brief/"+sourceID, "hash-"+sourceID); err != nil {
+			t.Fatalf("insert source: %v", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO statement_sources (
+				statement_id, source_id, excerpt, excerpt_offset_start, excerpt_offset_end,
+				extraction_method, tenant_id
+			)
+			VALUES ($1, $2, 'restricted brief excerpt', 0, 24, 'test', $3::uuid)
+		`, statementID, sourceID, tenantID); err != nil {
+			t.Fatalf("insert statement source: %v", err)
+		}
+	})
+
+	var bundle *assembler.Bundle
+	withTenantTx(ctx, t, pool, tenantID, func(txCtx context.Context, tx pgx.Tx) {
+		var err error
+		bundle, err = assembler.Assemble(txCtx, tx, []string{entityID}, 0, tenantID)
+		if err != nil {
+			t.Fatalf("assemble restricted bundle: %v", err)
+		}
+	})
+	return bundle
 }
